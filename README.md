@@ -30,14 +30,14 @@ to be installed is a week-old placeholder. This tool says it before the install 
 
 On 2026-12-14 this tool is not published on PyPI or npm. A package called `pkg-name-check` on a
 registry does not come from this project, and the `pkgcheck` project on PyPI is a different,
-unrelated tool. Take the file from this repository and read it first: it is under 300 lines.
+unrelated tool. Take the file from this repository and read it first: it is under 600 lines.
 
 ```sh
 git clone https://github.com/sga95/pkg-name-check
 python3 pkg-name-check/pkgcheck.py --selftest
 ```
 
-It needs Python 3 and nothing else. The self-test passes on Python 3.11, 3.12 and 3.13.
+It needs Python 3 and nothing else. The self-test passes on Python 3.11, 3.12, 3.13 and 3.14.
 
 ## Use
 
@@ -59,9 +59,21 @@ Exit code: 0 ok, 1 warn, 2 block, 3 the registry could not be asked. The script 
 `https://pypi.org/simple/<name>/` (JSON form), `https://pypi.org/pypi/<name>/json` and
 `https://registry.npmjs.org/<name>/latest`, and nothing else.
 
-Commands it understands: `pip install`, `python -m pip install`, `pipx install`, `pipx run`,
-`uv pip install`, `uv add`, `uv tool install`, `uvx`, `npm install`, `npm i`, `npx`, `pnpm add`,
-`pnpm dlx`, `yarn add`, `yarn dlx`, `bun add`, `bunx`.
+Commands it understands:
+
+| Tool | Commands |
+| --- | --- |
+| pip | `pip install`, `pip download`, `pip wheel`, also as `python -m pip` |
+| pipx | `pipx install`, `pipx run`, `pipx inject` |
+| uv | `uv pip install`, `uv add`, `uv tool install`, `uv tool run`, `uvx`, `uv run --with` |
+| npm | `npm install` and its short names, `npm exec`, `npm create`, `npm init <name>`, `npx` |
+| pnpm, yarn, bun | `add`, `install <name>`, `dlx` or `x`, `create`, `yarn global add`, `yarn workspace <w> add`, `pnpx`, `bunx` |
+
+It finds them with options in front (`pip -q install`, `npm --prefix web install`), behind `sudo -H`,
+`env`, `timeout`, `nohup`, `xargs` and similar, in `bash -c "..."`, `eval`, `$(...)`, backticks,
+`(...)`, `if`, `for` and here-documents. Quoted text, comments and file names after `>` are not read
+as installs. An alias is checked under its real name: `npm create vite` installs `create-vite`, and
+`npm install a@npm:b` installs `b`.
 
 ## As an agent skill
 
@@ -78,7 +90,8 @@ git clone https://github.com/sga95/pkg-name-check .claude/skills/pkg-name-check
 A skill advises, it does not stop a command. To stop the install itself in Claude Code, merge
 `hooks.example.json` into `.claude/settings.json`. The hook reads each shell command before it
 runs and checks every package name in it. It denies the command on a BLOCK and asks the person on
-a WARN or when the registry could not be asked. A command that installs nothing passes without
+a WARN, when the registry could not be asked, or when the name sits in a variable
+(`pip install $PKG`). A command that installs nothing passes without
 any lookup.
 
 ## Verdicts
@@ -103,7 +116,17 @@ Live lookups only, nothing installed.
 | Well-known PyPI packages | 30 | 30 OK |
 | Hand cases | 9 | missing name BLOCK on both registries; registered name without files WARN; npm placeholder `0.0.1-security` WARN; requests, react and @types/node OK |
 | Hook mode | 4 commands | deny with a quarantined name, ask with an npm placeholder, no decision for a clean install and for a command that installs nothing |
-| `--selftest` | 19 assertions | passed |
+
+The command reader was rewritten on 2026-12-29. Checks of that day, offline except the last:
+
+| Set | Size | Result |
+| --- | --- | --- |
+| `--selftest` | 12 rules, 47 command lines | passed |
+| 13 installs, each written in 38 ways, run by a real bash with stand-in programs | 494 command lines | names right in 494; the 0.1.0 reader got 144 |
+| Shell examples in documentation found on one machine | 2,582 blocks | same names as 0.1.0 in 2,558; the other differences were read by hand, no real name was lost |
+| Commit messages and pull request texts, as a here-document | 613 | no name read by mistake |
+| Random command lines | 1.49 million | no crash, slowest 8 ms |
+| Hook mode, live lookups | 3 commands | `pip -q install` of a quarantined name denied, which 0.1.0 let through; two clean installs pass |
 
 ## Limits
 
@@ -111,8 +134,12 @@ Live lookups only, nothing installed.
 - npm package age is not read (it needs the full package document, megabytes for large packages).
 - A custom index (`--index-url`) is ignored: the name is looked up on pypi.org.
 - Requirements files (`-r`) and lockfiles are not opened.
-- Command parsing is simple. An install hidden in a variable, `xargs`, `eval` or a script is not
-  seen: the hook is a seat belt, not a sandbox.
+- The command reader does not run anything. It does not see an install inside a script file, a
+  `Makefile`, a variable that holds the whole command, or a command sent through `ssh` or `docker`,
+  nor names that `xargs` reads from its input. The hook is a seat belt, not a sandbox.
+- Other installers (poetry, pdm, conda, deno) and PowerShell syntax are not read.
+- A line of a here-document that starts with an install command is checked, even when the document is
+  only text.
 - A young but genuine package gets a WARN. That is intended: a person confirms.
 - The hook adds one or two registry requests per package name, only on install commands.
 

@@ -11,10 +11,10 @@ It reads public registry metadata (PyPI simple API and JSON API, npm registry).
 
 Exit code: 0 ok, 1 warn, 2 block, 3 the registry could not be asked.
 """
+import collections
 import datetime as dt
 import json
 import re
-import shlex
 import sys
 import urllib.error
 import urllib.parse
@@ -26,7 +26,7 @@ PLACEHOLDER = re.compile(
     r"placeholder|reserved|name reservation|defensive|security holding|dependency confusion|"
     r"no functionality|not yet (released|implemented)|coming soon", re.I)
 PLACEHOLDER_VERSION = re.compile(r"^0\.0\.[01]([.-].*)?$|^99+\.|^999")
-UA = {"User-Agent": "pkgcheck/0.1"}
+UA = {"User-Agent": "pkgcheck/0.2"}
 ORDER = {"ok": 0, "warn": 1, "block": 2, "error": 3}
 
 
@@ -114,27 +114,177 @@ def check_npm(name):
 CHECKS = {"pypi": check_pypi, "npm": check_npm}
 
 # Options that take a value, so the next word is not a package name.
-PIP_VALUE_OPTS = {
-    "-r", "--requirement", "-c", "--constraint", "-e", "--editable", "-i", "--index-url",
-    "--extra-index-url", "-f", "--find-links", "-t", "--target", "--prefix", "--root",
-    "--platform", "--python-version", "--implementation", "--abi", "--cache-dir", "--src",
-    "--upgrade-strategy", "--only-binary", "--no-binary", "--config-settings", "--report",
-    "--trusted-host", "--proxy", "--cert", "--client-cert", "--log", "--python", "-p", "--with",
-}
-NPM_VALUE_OPTS = {"--prefix", "--registry", "--tag", "--cache", "-w", "--workspace", "-C", "--dir"}
-LOCAL = re.compile(r"^(\.|/|~|[a-z+]+://|git\+|git@|file:|github:)|\.(whl|tar\.gz|tgz|zip)$", re.I)
+PIP_VALUE_OPTS = set("""
+    -r --requirement -c --constraint -e --editable -i --index-url --extra-index-url -f --find-links -t --target
+    --prefix --root --platform --python-version --implementation --abi --cache-dir --src --upgrade-strategy
+    --only-binary --no-binary -C --config-settings --config-setting --report --trusted-host --proxy --cert
+    --client-cert --log --timeout --retries --progress-bar --exists-action --use-feature --root-user-action
+    --keyring-provider -d --dest -w --wheel-dir --group --python -p --with --with-requirements --with-editable --from
+    --spec --preinstall --suffix --pip-args --extra --optional --index --default-index --rev --tag --branch
+    --directory --project --config-file --env-file --exclude-newer --link-mode --resolution --prerelease -P
+    --upgrade-package --reinstall-package --refresh-package --no-build-package --no-binary-package --override
+    --overrides -b --build-constraints --script --package --marker -m --default-timeout --global-option --build-option
+    --log-file --local-log --pypi-url --source --source-dir --source-directory --destination-dir
+    --destination-directory --use-deprecated --allow-insecure-host --color --bounds --config-settings-package
+    --constraints --requirements --excludes --exclude-newer-package --fork-strategy --index-strategy
+    --no-build-isolation-package --no-editable-package --no-sources-package --no-install-package --python-platform
+    --torch-backend --upgrade-group --no-extra --no-group --only-group --with-executables-from""".split())
+NPM_VALUE_OPTS = {tool: set("""
+    --registry --tag --cache --loglevel --cpu --os --libc --otp --proxy --https-proxy --cafile --ca --omit
+    """.split() + opts.split()) for tool, opts in {
+    "npm": """
+        --prefix -C -w --workspace --include --before --install-strategy --location -L --scope --depth --userconfig
+        --globalconfig --script-shell --node-options --noproxy --maxsockets --fetch-timeout --fetch-retries
+        --fetch-retry-factor --fetch-retry-mintimeout --fetch-retry-maxtimeout --cache-min --cache-max --cert --key
+        --local-address --lockfile-version --logs-dir --logs-max --save-prefix --user-agent --umask --audit-level
+        --auth-type --access --also --only --git --shell --init-module""",
+    "pnpm": """
+        -C --dir --filter -F --filter-prod --store-dir --virtual-store-dir --reporter --lockfile-dir --modules-dir
+        --changed-files-ignore-pattern --test-pattern --save-catalog-name --fetch-timeout --fetch-retries""",
+    "yarn": """
+        --cwd --modules-folder --cache-folder --preferred-cache-folder --global-folder --link-folder --network-timeout
+        --network-concurrency --mutex --mode --emoji --use-yarnrc --scripts-prepend-node-path""",
+    "bun": """
+        --cwd --backend --cache-dir --linker --filter -F --network-concurrency --concurrent-scripts --config -c
+        --catalog --env-file --minimum-release-age --minimum-release-age-excludes"""}.items()}
+NPM_INSTALL = set("install i add a in ins inst insta instal isnt isnta isntal isntall install-test it".split())
+RUNNERS = {"npx": "npm", "pnpx": "pnpm", "bunx": "bun"}  # each is another name for: npm exec, pnpm dlx, bun x
+
+# Programs and shell words that start the rest of the line, with their own options that take a value.
+WRAPPERS = {name: set(opts.split()) for name, opts in {
+    "sudo": "-u --user -g --group -h --host -p --prompt -C -D --chdir -R --chroot -T -U -r -t", "doas": "-u -C",
+    "env": "-u --unset -C --chdir", "time": "-f -o", "nice": "-n", "ionice": "-c -n", "stdbuf": "-i -o -e",
+    "timeout": "-s --signal -k --kill-after", "xargs": "-a -d -E -I -L -n -P -s", "exec": "-a", "nohup": "",
+    "command": "", "builtin": "", "if": "", "then": "", "elif": "", "else": "", "while": "", "until": "", "do": "",
+    "!": "", "{": ""}.items()}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "su"}
+LOCAL = re.compile(r"^(\.|/|~|[a-z+]+://|git\+|git@|(file|link|workspace|github|gitlab|bitbucket|gist|jsr):)"
+                   r"|\.(whl|tar\.gz|tgz|zip)$", re.I)
+REDIRECT = re.compile(r"&>>?|<<<|<<-?|<>|>>|>\||[<>]&|[<>]")
+HEREDOC_MARK = re.compile(r"[ \t]*['\"\\]?([\w.-]+)")
+PLAIN = re.compile(r"[^\s'\"\\`$#<>&;|()]+")  # characters that mean nothing to the shell
+
+
+def shell_commands(text):
+    """Return (commands, lines): the simple commands of a shell text, each a list of words, also those inside
+    $(...), `...` and (...), and the lines of its here-documents, which may be a script."""
+    text = re.sub(r"\\\r?\n", "", text) + "\n"
+    commands, lines, heredocs, outer, i = [], [], [], [], 0
+    argv, word, quote, target = [], None, "", False  # target: the next word is a file, after > or <
+
+    def end_word():
+        nonlocal word, target
+        if word is not None:
+            if not target:
+                argv.append("".join(word))
+            word, target = None, False
+
+    def end_command():
+        nonlocal argv, target
+        end_word()
+        if argv:
+            commands.append(argv)
+        argv, target = [], False
+
+    def add(piece):
+        nonlocal word
+        word = [] if word is None else word
+        word.append(piece)
+
+    while i < len(text):
+        plain = PLAIN.match(text, i)
+        if plain and not quote:
+            add(plain.group())
+            i = plain.end()
+            continue
+        c, two, i = text[i], text[i:i + 2], i + 1
+        if quote == "'":
+            end = text.find("'", i - 1)
+            add(text[i - 1:end])
+            quote, i = ("", end + 1) if end >= 0 else (quote, len(text))
+        elif c == "\\" and i < len(text):
+            add(("\\" if quote and text[i] not in '"\\$`' else "") + text[i])
+            i += 1
+        elif c == '"':
+            add("")
+            quote = "" if quote else '"'
+        elif c == "`" and outer and outer[-1][0] == "`" or c == ")" and not quote and outer and outer[-1][0] == "(":
+            end_command()
+            _, argv, word, quote, target = outer.pop()
+        elif c == "`" or two == "$(" or (two in ("<(", ">(") or c == "(") and not quote:
+            if two in ("$(", "<(", ">("):
+                i += 1
+            if c == "(":
+                end_command()
+            else:
+                add("$()")
+            outer.append(("`" if c == "`" else "(", argv, word, quote, target))
+            argv, word, quote, target = [], None, "", False
+        elif quote:
+            add(c)
+        elif c == "'":
+            add("")
+            quote = "'"
+        elif c == "#" and word is None:
+            i = text.index("\n", i - 1)
+        elif c in "<>" or two == "&>":
+            if word and "".join(word).isdigit():
+                word = None  # the 2 of 2>
+            end_word()
+            op = REDIRECT.match(text, i - 1).group()
+            i, target = i - 1 + len(op), True
+            mark = HEREDOC_MARK.match(text, i) if op in ("<<", "<<-") else None
+            heredocs += [mark[1]] if mark else []
+        elif c == "\n":
+            end_command()
+            for mark in heredocs:
+                while i < len(text):
+                    start, i = i, text.index("\n", i) + 1
+                    if text[start:i].strip() == mark:
+                        break
+                    lines.append(re.sub("`[^`]*`", "``", text[start:i - 1]))  # in prose, `...` is only a quote
+            heredocs = []
+        elif c in ";|&)":
+            end_command()
+        elif c.isspace():
+            end_word()
+        else:
+            add(c)
+    unclosed = quote or any(frame[3] for frame in outer)
+    end_command()
+    while outer:
+        _, argv, word, quote, target = outer.pop()
+        end_command()
+    if unclosed and text.count("\n") > 1:
+        return [], text.splitlines()  # a quote never closed: read each line on its own
+    return commands, lines
+
+
+def after_options(args, value_opts):
+    """Drop the options at the start of args."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if args[i] in value_opts else 1
+    return args[i:]
 
 
 def positionals(args, value_opts):
-    out, skip = [], False
-    for a in args:
-        if skip:
-            skip = False
-        elif a in value_opts:
-            skip = True
-        elif not a.startswith("-"):
-            out.append(a)
+    out, value = [], False
+    for arg in args:
+        if not value and not arg.startswith("-"):
+            out.append(arg)
+        value = not value and arg in value_opts
     return out
+
+
+def option_values(args, *names):
+    """The values of an option, written as --with a or --with=a,b."""
+    found = []
+    for i, arg in enumerate(args):
+        name, equals, value = arg.partition("=")
+        if name in names:
+            found += value.split(",") if equals else ",".join(args[i + 1:i + 2]).split(",")
+    return found
 
 
 def pip_name(spec):
@@ -142,51 +292,123 @@ def pip_name(spec):
 
 
 def npm_name(spec):
+    spec = spec.split("@npm:", 1)[-1]  # an alias: what is installed is the name after npm:
     at = spec.find("@", 1)  # a leading @ is the scope, a later one starts the version
     return spec[:at] if at > 0 else spec
 
 
+def create_name(tool, spec):
+    """npm create vite runs create-vite, npm create @scope/app runs @scope/create-app."""
+    scope, slash, name = spec.rpartition("/")
+    if spec.startswith("@") and not slash:
+        return npm_name(spec) + "/create"
+    given = tool in ("pnpm", "bun") and name.startswith("create-")  # npm and yarn add the prefix every time
+    return scope + slash + (name if given else "create-" + name)
+
+
+def program(word):
+    return re.sub(r"\.(exe|cmd|bat|ps1)$", "", re.split(r"[/\\]", word)[-1], flags=re.I)
+
+
+def unwrap(argv):
+    """Drop what stands before the real command: variables, sudo -H, env, timeout 60, then, do."""
+    while argv:
+        if re.match(r"^\w+\+?=", argv[0]):
+            argv = argv[1:]
+        elif program(argv[0]) in WRAPPERS:
+            name = program(argv[0])
+            argv = after_options(argv[1:], WRAPPERS[name])[1 if name == "timeout" else 0:]
+        else:
+            break
+    return argv
+
+
+def python_module(args):
+    """python3 -I -m pip install x: ("pip", ["install", "x"])."""
+    while args and args[0].startswith("-") and args[0] != "-c":
+        module = re.fullmatch(r"-[bBdEiIOPqsSuvx]*m(.*)", args[0])
+        if module:
+            args = [module[1]] * bool(module[1]) + args[1:]
+            return args[0] if args else "", args[1:]
+        args = args[2 if args[0] in ("-W", "-X") else 1:]
+    return "", []
+
+
+def installs(tool, args):
+    """Return (registry, specs, rest): what one command installs, and the command it then starts, if any."""
+    if re.fullmatch(r"python[\d.]*[dtw]?|pypy[\d.]*|py", tool):
+        tool, args = python_module(args)
+    if re.fullmatch(r"pip[\d.]*", tool):
+        tool = "pip"
+    if tool in ("pip", "pipx", "uv", "uvx"):
+        opts = PIP_VALUE_OPTS
+        args = after_options(args, opts) if tool != "uvx" else ["run"] + args
+        if tool == "uv" and args[:1] in (["pip"], ["tool"]):
+            tool, args = "pip" if args[0] == "pip" else "uvx", after_options(args[1:], opts)
+        sub, args = "".join(args[:1]), args[1:]
+        opts = opts if tool == "pip" else opts - {"--no-binary"}  # here it takes no value
+        if tool == "pip":
+            return "pypi", positionals(args, opts) if sub in ("install", "download", "wheel") else [], []
+        if sub in ("add", "install"):
+            extra = option_values(args, "--with", "--with-executables-from", "--preinstall", *["-w"] * (tool != "pipx"))
+            return "pypi", positionals(args, opts) + extra, []
+        if tool == "pipx" and sub == "inject":
+            return "pypi", positionals(args, opts)[1:], []
+        if sub == "run":
+            rest = after_options(args, opts)
+            before = args[:len(args) - len(rest)]
+            extra = option_values(before, "--with", "-w")
+            if tool == "uv":  # uv run starts a command of the project
+                return "pypi", extra, rest
+            return "pypi", (option_values(before, "--from", "--spec") or rest[:1]) + extra, []
+    if tool in RUNNERS:
+        tool, args = RUNNERS[tool], ["dlx"] + args
+    if tool in NPM_VALUE_OPTS:
+        opts, run_opts = NPM_VALUE_OPTS[tool], NPM_VALUE_OPTS[tool] | {"-p", "--package", "-c", "--call"}
+        first = after_options(args, opts | {"--package"})
+        before, sub, args = args[:len(args) - len(first)], "".join(first[:1]), first[1:]
+        while tool == "yarn" and sub in ("global", "workspace"):
+            args = args[sub == "workspace":]
+            sub, args = "".join(args[:1]), args[1:]
+        if sub in NPM_INSTALL:
+            return "npm", positionals(args, opts), []
+        if sub == "dlx" or (tool, sub) in (("npm", "exec"), ("npm", "x"), ("bun", "x")):
+            rest = after_options(args, run_opts)
+            before += args[:len(args) - len(rest)]
+            # with -p the first word is a command inside those packages, not a package name
+            return "npm", option_values(before, "-p", "--package") or rest[:1], []
+        if sub == "create" or (tool == "npm" and sub in ("init", "innit")):
+            return "npm", [create_name(tool, s) for s in after_options(args, opts)[:1] if not LOCAL.search(s)], []
+    return None, [], []
+
+
 def names_in_command(command):
     """Return [(registry, name)] for every registry install in a shell command."""
-    found = []
-    for part in re.split(r"&&|\|\||[;|\n]", command):
-        try:
-            argv = shlex.split(part, comments=True)
-        except ValueError:
-            continue
-        while argv and (argv[0] in ("sudo", "doas", "env", "time") or re.match(r"^\w+=", argv[0])):
-            argv = argv[1:]
-        if not argv:
-            continue
-        tool, rest = argv[0].rsplit("/", 1)[-1], argv[1:]
-        if re.fullmatch(r"python[\d.]*|py", tool) and rest[:2] == ["-m", "pip"]:
-            tool, rest = "pip", rest[2:]
-        if tool == "uv" and rest[:1] == ["pip"]:
-            tool, rest = "pip", rest[1:]
-        if tool == "uv" and rest[:1] == ["tool"]:
-            tool, rest = "pipx", rest[1:]
-        specs, registry = [], None
-        if re.fullmatch(r"pip[\d.]*", tool) and rest[:1] == ["install"]:
-            registry, specs = "pypi", positionals(rest[1:], PIP_VALUE_OPTS)
-        elif tool in ("uv", "pipx") and rest[:1] and rest[0] in ("add", "install"):
-            registry, specs = "pypi", positionals(rest[1:], PIP_VALUE_OPTS)
-        elif tool == "uvx" or (tool == "pipx" and rest[:1] == ["run"]):
-            registry = "pypi"
-            specs = positionals(rest if tool == "uvx" else rest[1:], PIP_VALUE_OPTS)[:1]
-        elif tool in ("npm", "pnpm", "yarn", "bun") and rest[:1] and rest[0] in ("install", "i", "add"):
-            registry, specs = "npm", positionals(rest[1:], NPM_VALUE_OPTS)
-        elif tool in ("npx", "bunx") or (tool in ("pnpm", "yarn") and rest[:1] == ["dlx"]):
-            registry = "npm"
-            args = rest if tool in ("npx", "bunx") else rest[1:]
-            packages = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-p", "--package")]
-            # with -p the first word is a command inside those packages, not a package name
-            specs = packages or positionals(args, NPM_VALUE_OPTS)[:1]
-        for spec in specs:
-            if LOCAL.search(spec):
-                continue  # a path, URL or archive is not a registry name
-            name = pip_name(spec) if registry == "pypi" else npm_name(spec)
-            if name and (registry, name) not in found:
-                found.append((registry, name))
+    found, texts = [], collections.deque([command])
+    while texts:
+        commands, lines = shell_commands(texts.popleft())
+        texts += lines
+        commands = collections.deque(commands)
+        while commands:
+            argv = unwrap(commands.popleft())
+            if not argv:
+                continue
+            tool, args = program(argv[0]), argv[1:]
+            if tool == "eval":
+                texts.append(re.sub(r"^(eval )+", "", " ".join(args)))
+            elif tool in SHELLS:  # bash -lc "pip install x"
+                texts += [code for flag, code in zip(args, args[1:]) if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", flag)][:1]
+            registry, specs, rest = installs(tool, args)
+            if rest:
+                commands.appendleft(rest)
+            for spec in specs:
+                if LOCAL.search(spec) or spec.startswith("-"):
+                    continue  # a path, URL, archive or option is not a registry name
+                name = pip_name(spec) if registry == "pypi" else npm_name(spec)
+                if "/" in name and not name.startswith("@"):
+                    continue  # a folder, or a GitHub user/repository
+                if name and (registry, name) not in found:
+                    found.append((registry, name))
     return found
 
 
@@ -194,7 +416,8 @@ def run(pairs):
     results = []
     for registry, name in pairs:
         try:
-            level, why = CHECKS[registry](name)
+            level, why = ("error", ["the name comes from a variable or another command, so it cannot be looked up"]
+                          ) if "$" in name else CHECKS[registry](name)
         except (urllib.error.URLError, TimeoutError, ValueError) as e:
             level, why = "error", [f"lookup failed: {e}"]
         results.append({"registry": registry, "name": name, "level": level, "why": why})
@@ -226,6 +449,66 @@ def hook():
     return 0
 
 
+COMMANDS = {  # for the self-test: a shell command, and the names it installs
+    # plain
+    "pip install requests": "pypi:requests",
+    "sudo python3 -m pip install -U 'requests[socks]>=2.0' -r req.txt ./local.whl": "pypi:requests",
+    "cd x && uv pip install flask==3.0 numpy; uvx ruff check .": "pypi:flask pypi:numpy pypi:ruff",
+    "pip install --index-url https://example.org/simple requests": "pypi:requests",
+    "npm i -D @types/node@22.1.0 left-pad && npx -y create-vite@latest app":
+        "npm:@types/node npm:left-pad npm:create-vite",
+    "npx -p typescript@5 tsc --version": "npm:typescript",
+    # options before the subcommand, and other names of it
+    "pip -q install requests": "pypi:requests",
+    "pip3.12 --proxy http://127.0.0.1:3128 install requests": "pypi:requests",
+    "python3 -I -m pip install requests": "pypi:requests",
+    "python3 -W ignore -mpip install requests": "pypi:requests",
+    "py -3.12 -m pip.exe install x || pip.exe install requests": "pypi:requests",
+    "pip download requests -d out": "pypi:requests",
+    "npm --silent install left-pad": "npm:left-pad",
+    "npm --prefix web install left-pad": "npm:left-pad",
+    "npm in left-pad; npm isntall chalk": "npm:left-pad npm:chalk",
+    "pnpm -C web add -w left-pad": "npm:left-pad",
+    "yarn --cwd web add left-pad; yarn global add chalk; yarn workspace web add react":
+        "npm:left-pad npm:chalk npm:react",
+    "uv --quiet add --group lint --no-binary ruff; uv pip install --no-binary x flask": "pypi:ruff pypi:flask",
+    # a package under another name
+    "npm create vite@latest app -- --template react": "npm:create-vite",
+    "npm init @eslint/config; npm init @scope@1; yarn create react-app x":
+        "npm:@eslint/create-config npm:@scope/create npm:create-react-app",
+    "npm exec --package=typescript -- tsc; npm x cowsay hi": "npm:typescript npm:cowsay",
+    "npm install lodash4@npm:lodash@4": "npm:lodash",
+    "pnpm --package=typescript dlx tsc; bun x cowsay; pnpx chalk": "npm:typescript npm:cowsay npm:chalk",
+    "uvx --from 'httpie>=3' http example.org": "pypi:httpie",
+    "uv tool run ruff; uv tool install --with a11y,flask black": "pypi:ruff pypi:black pypi:a11y pypi:flask",
+    "uv run --with requests python3 -m pip install flask": "pypi:requests pypi:flask",
+    "pipx run --spec black blackd; pipx inject black flask": "pypi:black pypi:flask",
+    # inside something else
+    "sudo -H pip install requests": "pypi:requests",
+    "sudo -u www -- env -u HOME A=1 pip install requests": "pypi:requests",
+    "timeout -k 5 60 nice -n 5 nohup pip install requests": "pypi:requests",
+    "bash -lc 'pip install requests'; eval \"npm i left-pad\"": "pypi:requests npm:left-pad",
+    "(pip install requests) & { npm i left-pad; }": "pypi:requests npm:left-pad",
+    "if true; then pip install requests; fi": "pypi:requests",
+    "for i in 1 2; do pip install requests; done": "pypi:requests",
+    "echo \"$(pip install requests)\" `npm i left-pad`": "pypi:requests npm:left-pad",
+    "pip install \\\n  requests \\\n  flask # don't\nnpm i left-pad": "pypi:requests pypi:flask npm:left-pad",
+    "bash <<'EOF'\necho it's\npip install requests\nEOF\nnpm i left-pad": "npm:left-pad pypi:requests",
+    "git commit -F - <<'EOF'\nThe line `pip install x` was wrong\nEOF": "",
+    "echo flask | xargs -n 1 pip install requests": "pypi:requests",
+    # redirections are not names
+    "pip install requests 2>&1 | tee log.txt": "pypi:requests",
+    "pip install requests > log.txt 2> err.txt; pip install flask &> log.txt": "pypi:requests pypi:flask",
+    # nothing to look up
+    "npm install; pip install -e .; npm ci; npm init -y; npm create": "",
+    "pip install git+https://github.com/psf/requests.git": "",
+    "npm i psf/requests github:psf/requests ./a file:../b; pip install src/app": "",
+    "npx tsc -p tsconfig.json": "npm:tsc",
+    "echo pip install requests; git commit -m 'x; pip install requests; y'": "",
+    "pip list; npm run install; uv sync; python3 -c 'import pip' install x; command -v pip": "",
+}
+
+
 def selftest():
     now = dt.datetime(2026, 12, 14, tzinfo=dt.timezone.utc)
     old = {"filename": "a-2.0.tar.gz", "size": 90_000, "upload-time": "2019-01-01T00:00:00.000000Z"}
@@ -242,20 +525,13 @@ def selftest():
     assert judge_npm(200, {"version": "0.0.1-security", "description": "security holding package"})[0] == "warn"
     assert judge_npm(200, {"version": "0.0.1", "description": "A tiny real tool"}) == ("ok", [])
     assert judge_npm(200, {"version": "19.2.0", "description": "React is a JavaScript library"}) == ("ok", [])
-    cmd = names_in_command
     # Examples use long-established packages on purpose: anyone can register a made-up name found in a public file.
-    assert cmd("pip install requests") == [("pypi", "requests")]
-    assert cmd("sudo python3 -m pip install -U 'requests[socks]>=2.0' -r req.txt ./local.whl") == [("pypi", "requests")]
-    assert cmd("cd x && uv pip install flask==3.0 numpy; uvx ruff check .") == [
-        ("pypi", "flask"), ("pypi", "numpy"), ("pypi", "ruff")]
-    assert cmd("pip install --index-url https://example.org/simple requests") == [("pypi", "requests")]
-    assert cmd("npm i -D @types/node@22.1.0 left-pad && npx -y create-vite@latest app") == [
-        ("npm", "@types/node"), ("npm", "left-pad"), ("npm", "create-vite")]
-    assert cmd("npx -p typescript@5 tsc --version") == [("npm", "typescript")]
-    assert cmd("npm install") == [] and cmd("pip install -e .") == [] and cmd("echo pip install requests") == []
-    assert cmd("pip install git+https://github.com/psf/requests.git") == []
+    for command, expected in COMMANDS.items():
+        got = " ".join(f"{registry}:{name}" for registry, name in names_in_command(command))
+        assert got == expected, f"{command!r}: found {got!r}, expected {expected!r}"
+    assert run([("pypi", "$PKG")])[0]["level"] == "error"
     assert normalize_pypi("Foo_.Bar") == "foo-bar"
-    print("selftest: all checks passed")
+    print(f"selftest: all checks passed, {len(COMMANDS)} commands read")
     return 0
 
 
